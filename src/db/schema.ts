@@ -39,15 +39,26 @@ export const worldClocks = pgTable("world_clocks", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
-/** Per-prayer customisation: manual time, minute offset and reminder toggle. */
+/**
+ * Per-prayer customisation.
+ *
+ * A manual entry is stored as a *calibration*: `mode = 'mosque'` keeps the
+ * anchor jamaat time in `custom_time` plus the gap to the astronomical adhan in
+ * `offset_minutes`, and `calibrated_on` records the day it was captured. The
+ * daily schedule is rebuilt as astronomy + that gap, so the user's masjid time
+ * follows the seasons instead of drifting (see src/lib/calibration.ts).
+ */
 export const prayerPrefs = pgTable(
   "prayer_prefs",
   {
     id: serial("id").primaryKey(),
     prayerKey: text("prayer_key").notNull(),
     label: text("label").notNull().default(""),
+    mode: text("mode").notNull().default("astro"),
     customTime: text("custom_time"),
     offsetMinutes: integer("offset_minutes").notNull().default(0),
+    calibratedOn: text("calibrated_on"),
+    roundToMinutes: integer("round_to_minutes").notNull().default(0),
     reminderEnabled: boolean("reminder_enabled").notNull().default(true),
     updatedAt: timestamp("updated_at").notNull().defaultNow(),
   },

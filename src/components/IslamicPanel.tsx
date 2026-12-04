@@ -5,13 +5,24 @@ import {
   METHODS,
   PRAYER_META,
   PRAYER_ORDER,
-  computePrayerTimes,
   formatMinutes,
   minutesToInputValue,
   parseTimeToMinutes,
   type MethodKey,
   type PrayerKey,
 } from "@/lib/prayer";
+import {
+  PRAYER_MODE_META,
+  PRAYER_MODES,
+  ROUND_BLOCKS,
+  clockGap,
+  dateKeyInZone,
+  prefFromDraft,
+  resolveSchedule,
+  roundToBlock,
+  seasonalShift,
+  type PrayerMode,
+} from "@/lib/calibration";
 import { upcomingIslamicEvents } from "@/lib/islamicEvents";
 import { toHijri } from "@/lib/calendars";
 import { zoneOffsetMinutes } from "@/lib/timezones";
@@ -29,39 +40,73 @@ import { Panel, SectionTitle, Toggle, Touchable } from "./ui";
 
 export type ScheduleItem = {
   key: PrayerKey;
+  /** Final time shown and used for the reminder. */
   minutes: number;
-  custom: boolean;
+  /** Today's astronomical adhan, before the user's calibration. */
+  base: number;
+  /** `T_astro(d) − T_astro(d₀)`: what the sky did since calibration. */
+  drift: number | null;
+  /** `YYYY-MM-DD` the masjid gap was captured on. */
+  calibratedOn: string | null;
+  mode: PrayerMode;
   offset: number;
+  roundToMinutes: number;
   reminder: boolean;
 };
 
+/**
+ * The day's schedule.
+ *
+ * Every item is `T_astro(d) + Δuser`, so a masjid time typed once keeps its gap
+ * to the adhan as the seasons move (see `src/lib/calibration.ts`).
+ */
 export function buildSchedule(
   date: Date,
   settings: Settings,
   prefs: PrayerPref[],
 ): ScheduleItem[] {
-  const tzHours = zoneOffsetMinutes(date, settings.timezone) / 60;
-  const times = computePrayerTimes(date, {
-    latitude: settings.latitude,
-    longitude: settings.longitude,
-    timezoneOffsetHours: tzHours,
-    method: settings.method as MethodKey,
-    asrJuristic: settings.asrJuristic,
-  });
-  const prefMap = new Map(prefs.map((p) => [p.prayerKey, p]));
+  const resolved = resolveSchedule(date, settings, prefs);
+  const reminderByKey = new Map(prefs.map((p) => [p.prayerKey, p.reminderEnabled]));
   return PRAYER_ORDER.map((key) => {
-    const pref = prefMap.get(key);
-    const customMinutes = pref?.customTime ? parseTimeToMinutes(pref.customTime) : null;
-    const base = customMinutes ?? Math.round(times[key] * 60);
-    const offset = pref?.offsetMinutes ?? 0;
+    const item = resolved[key];
     return {
       key,
-      minutes: ((base + offset) % 1440 + 1440) % 1440,
-      custom: customMinutes !== null,
-      offset,
-      reminder: pref?.reminderEnabled ?? true,
+      minutes: item.minutes,
+      base: item.base,
+      drift: seasonalShift(key, item.calibratedOn, date, settings),
+      calibratedOn: item.calibratedOn,
+      mode: item.mode,
+      offset: item.offset,
+      roundToMinutes: item.roundToMinutes,
+      reminder: reminderByKey.get(key) ?? true,
     };
   });
+}
+
+/**
+ * Live preview for the open editor: what the row will show once saved.
+ * "minutes" is the time before board rounding, "final" is what is displayed.
+ */
+function resolvePreview(
+  item: ScheduleItem,
+  mode: PrayerMode,
+  draftTime: string,
+  draftOffset: number,
+  roundToMinutes: number,
+) {
+  const typed = parseTimeToMinutes(draftTime);
+  const offset =
+    mode === "fixed"
+      ? 0
+      : mode === "mosque"
+        ? typed !== null && typed !== item.minutes
+          ? clockGap(typed, item.base)
+          : item.offset
+        : draftOffset;
+  const target =
+    mode === "fixed" && typed !== null ? typed : item.base + offset;
+  const final = roundToBlock(target, roundToMinutes);
+  return { offset, minutes: target, final };
 }
 
 function minutesNowIn(date: Date, timezone: string): number {
@@ -88,8 +133,10 @@ export default function IslamicPanel({
   const [banner, setBanner] = useState<string | null>(null);
   const firedRef = useRef<Set<string>>(new Set());
   const [editing, setEditing] = useState<PrayerKey | null>(null);
+  const [draftMode, setDraftMode] = useState<PrayerMode>("astro");
   const [draftTime, setDraftTime] = useState("");
   const [draftOffset, setDraftOffset] = useState(0);
+  const [draftRound, setDraftRound] = useState(0);
 
   const today = useMemo(
     () => new Date(now.getFullYear(), now.getMonth(), now.getDate()),
@@ -153,18 +200,33 @@ export default function IslamicPanel({
   };
 
   const openEditor = (item: ScheduleItem) => {
+    const pref = prefs.find((p) => p.prayerKey === item.key);
     setEditing(item.key);
-    setDraftTime(minutesToInputValue(item.minutes - item.offset));
-    setDraftOffset(item.offset);
+    setDraftMode(item.mode);
+    setDraftTime(minutesToInputValue(item.minutes));
+    setDraftOffset(pref?.mode === "astro" ? pref.offsetMinutes : 0);
+    setDraftRound(item.roundToMinutes);
   };
 
-  const saveEditor = async (item: ScheduleItem, clear = false) => {
-    await onPref({
-      prayerKey: item.key,
-      customTime: clear ? null : draftTime || null,
-      offsetMinutes: clear ? 0 : draftOffset,
+  /**
+   * Closing the sheet turns the session into a stored calibration. A changed
+   * "Masjid time" re-measures the gap to today's adhan; an untouched one keeps
+   * the existing offset so opening the editor twice cannot creep the time.
+   */
+  const saveEditor = async (item: ScheduleItem, reset = false) => {
+    const pref = prefFromDraft({
+      key: item.key,
+      mode: reset ? "astro" : draftMode,
+      baseMinutes: item.base,
+      displayedMinutes: item.minutes,
+      draftTime: reset ? "" : draftTime,
+      draftOffset: reset ? 0 : draftOffset,
+      roundToMinutes: reset ? 0 : draftRound,
       reminderEnabled: item.reminder,
+      todayKey: dateKeyInZone(now, settings.timezone),
+      previous: reset ? null : prefs.find((p) => p.prayerKey === item.key),
     });
+    await onPref(pref);
     setEditing(null);
   };
 
@@ -259,15 +321,27 @@ export default function IslamicPanel({
                         <span className="text-[11px]" dir="rtl" style={{ color: "var(--muted)" }}>
                           {meta.arabic}
                         </span>
-                        {item.custom ? (
-                          <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[9px] uppercase tracking-wide">
-                            custom
+                        {item.mode !== "astro" ? (
+                          <span
+                            className="rounded-full px-1.5 py-0.5 text-[9px] uppercase tracking-wide"
+                            style={{
+                              background: item.mode === "fixed" ? "rgba(255,196,0,0.22)" : "var(--accent-soft)",
+                              color: item.mode === "fixed" ? "#ffd166" : "var(--fg)",
+                            }}
+                            title={PRAYER_MODE_META[item.mode].hint}
+                          >
+                            {item.mode === "fixed" ? "fixed" : "masjid"}
                           </span>
                         ) : null}
-                        {item.offset !== 0 ? (
+                        {item.mode !== "fixed" && item.offset !== 0 ? (
                           <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[9px]">
                             {item.offset > 0 ? "+" : ""}
                             {item.offset}m
+                          </span>
+                        ) : null}
+                        {item.roundToMinutes > 0 ? (
+                          <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[9px]">
+                            /{item.roundToMinutes}
                           </span>
                         ) : null}
                       </div>
@@ -286,10 +360,12 @@ export default function IslamicPanel({
                           onChange={(next) =>
                             onPref({
                               prayerKey: item.key,
-                              customTime: item.custom
-                                ? minutesToInputValue(item.minutes - item.offset)
-                                : null,
+                              mode: item.mode,
+                              customTime:
+                                item.mode === "astro" ? null : minutesToInputValue(item.minutes),
                               offsetMinutes: item.offset,
+                              calibratedOn: null,
+                              roundToMinutes: item.roundToMinutes,
                               reminderEnabled: next,
                             })
                           }
@@ -310,9 +386,52 @@ export default function IslamicPanel({
 
                   {editing === item.key ? (
                     <div className="fade border-t px-3 py-3" style={{ borderColor: "var(--panel-border)" }}>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        <label className="text-[11px]">
-                          <span style={{ color: "var(--muted)" }}>Custom time (overrides calculation)</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PRAYER_MODES.map((m) => (
+                          <Touchable
+                            key={m}
+                            onClick={() => {
+                              setDraftMode(m);
+                              if (m !== "astro") setDraftTime(minutesToInputValue(item.minutes));
+                            }}
+                            className="rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold"
+                            style={{
+                              borderColor: "var(--panel-border)",
+                              background: draftMode === m ? "var(--accent)" : "rgba(255,255,255,0.07)",
+                              color: draftMode === m ? "#0b1020" : "var(--fg)",
+                            }}
+                          >
+                            {PRAYER_MODE_META[m].label}
+                          </Touchable>
+                        ))}
+                      </div>
+
+                      <p className="mt-2 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                        {PRAYER_MODE_META[draftMode].hint}
+                      </p>
+
+                      {draftMode === "astro" ? (
+                        <label className="mt-2 block text-[11px]">
+                          <span style={{ color: "var(--muted)" }}>
+                            Safety margin ({draftOffset > 0 ? "+" : ""}
+                            {draftOffset}m) — nudges the calculated adhan
+                          </span>
+                          <input
+                            type="range"
+                            min={-30}
+                            max={30}
+                            value={draftOffset}
+                            onChange={(e) => setDraftOffset(Number(e.target.value))}
+                            className="mt-2 w-full accent-[var(--accent)]"
+                          />
+                        </label>
+                      ) : (
+                        <label className="mt-2 block text-[11px]">
+                          <span style={{ color: "var(--muted)" }}>
+                            {draftMode === "fixed"
+                              ? "Clock time (will not follow the season)"
+                              : "Your masjid's jamaat time today"}
+                          </span>
                           <input
                             type="time"
                             value={draftTime}
@@ -321,18 +440,75 @@ export default function IslamicPanel({
                             style={{ borderColor: "var(--panel-border)" }}
                           />
                         </label>
-                        <label className="text-[11px]">
-                          <span style={{ color: "var(--muted)" }}>Minute adjustment ({draftOffset}m)</span>
-                          <input
-                            type="range"
-                            min={-30}
-                            max={30}
-                            value={draftOffset}
-                            onChange={(e) => setDraftOffset(Number(e.target.value))}
-                            className="mt-3 w-full accent-[var(--accent)]"
-                          />
-                        </label>
+                      )}
+
+                      <div className="mt-2 rounded-xl border px-2.5 py-2 text-[11px]" style={{ borderColor: "var(--panel-border)" }}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span style={{ color: "var(--muted)" }}>Round up to board blocks</span>
+                          <div className="flex gap-1">
+                            {ROUND_BLOCKS.map((b) => (
+                              <button
+                                key={b}
+                                type="button"
+                                onClick={() => setDraftRound(b)}
+                                className="rounded-lg px-2 py-1 text-[10px] font-semibold"
+                                style={{
+                                  background: draftRound === b ? "var(--accent)" : "rgba(255,255,255,0.08)",
+                                  color: draftRound === b ? "#0b1020" : "var(--fg)",
+                                }}
+                              >
+                                {b === 0 ? "off" : `${b}m`}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       </div>
+
+                      {(() => {
+                        const preview = resolvePreview(item, draftMode, draftTime, draftOffset, draftRound);
+                        return (
+                          <div className="mt-2 space-y-1 rounded-xl px-2.5 py-2 text-[11px]" style={{ background: "var(--accent-soft)" }}>
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: "var(--muted)" }}>Sun today</span>
+                              <span className="tabular-nums">{formatMinutes(item.base, settings.use24Hour)}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: "var(--muted)" }}>
+                                {draftMode === "astro" ? "After margin" : `Gap stored (${preview.offset > 0 ? "+" : ""}${preview.offset}m)`}
+                              </span>
+                              <span className="tabular-nums">{formatMinutes(preview.minutes, settings.use24Hour)}</span>
+                            </div>
+                            <div className="flex justify-between gap-2 font-semibold">
+                              <span>Shown &amp; reminded</span>
+                              <span className="tabular-nums" style={{ color: "var(--accent)" }}>
+                                {formatMinutes(preview.final, settings.use24Hour)}
+                              </span>
+                            </div>
+                            {draftMode === "mosque" ? (
+                              <p style={{ color: "var(--muted)" }}>
+                                This gap is remembered and re-applied every day, so the time follows
+                                sunrise and sunset on its own.
+                              </p>
+                            ) : null}
+                            {draftMode === "fixed" ? (
+                              <p style={{ color: "#ffd166" }}>
+                                A fixed time ignores the sun: in Dhaka Fajr moves ~100 minutes between
+                                January and June, so this will drift from the adhan.
+                              </p>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
+
+                      {item.drift !== null && item.mode === "mosque" ? (
+                        <p className="mt-2 text-[11px]" style={{ color: "var(--muted)" }}>
+                          Since you calibrated on {item.calibratedOn}, the sun moved{" "}
+                          {item.drift > 0 ? "+" : ""}
+                          {item.drift}m and this time followed it — nothing to redo.
+                          {draftRound > 0 ? ` Then rounded up to the ${draftRound}-minute block.` : ""}
+                        </p>
+                      ) : null}
+
                       <div className="mt-2 flex gap-2">
                         <Touchable
                           onClick={() => saveEditor(item)}
@@ -528,9 +704,11 @@ export default function IslamicPanel({
           </Touchable>
 
           <p className="text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
-            Times are computed astronomically for {settings.locationName} ({settings.timezone}). Tap ✎ on any
-            prayer to set your own masjid jamaat time or nudge it by minutes; the reminder follows your custom
-            time. Keep this tab open for alarms to fire.
+            Times are computed astronomically for {settings.locationName} ({settings.timezone}) and move a
+            little every day, so a fixed clock time drifts. Tap ✎ on a prayer and choose{" "}
+            <strong>Masjid time</strong> once: the gap to your masjid&apos;s jamaat is stored and re-applied on
+            every future day, so the reminder follows the season by itself. Keep this tab open for alarms to
+            fire.
           </p>
         </div>
       ) : null}

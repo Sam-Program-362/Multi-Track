@@ -208,6 +208,11 @@ export type ReminderItem = {
   /** Minutes past midnight in the user's configured timezone. */
   minutes: number;
   enabled: boolean;
+  /**
+   * 0 = today, 1 = tomorrow … for that day's own prayer time. Prayer times
+   * shift daily, so each day carries its own computed minute value.
+   */
+  dayOffset?: number;
 };
 
 /**
@@ -244,7 +249,10 @@ export async function schedulePrayerReminders(options: {
   for (let day = 0; day < REMINDER_HORIZON_DAYS; day += 1) {
     const date = new Date();
     date.setDate(date.getDate() + day);
-    active.forEach((item, index) => {
+    // Items already carry a per-day minute value; a caller that only supplied
+    // one day (dayOffset undefined) reuses it for the whole horizon.
+    const forDay = active.filter((item) => (item.dayOffset ?? 0) === day);
+    forDay.forEach((item, index) => {
       const at = zonedTimeToDate(date, timezone, item.minutes);
       if (at.getTime() <= now) return;
       const meta = PRAYER_META[item.key];

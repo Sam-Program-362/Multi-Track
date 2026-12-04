@@ -121,13 +121,19 @@ export function computePrayerTimes(date: Date, opts: PrayerOptions): ComputedTim
     return fixHour(12 - equation);
   };
 
+  /**
+   * Hour angle for a solar depression angle, or `NaN` when the sun never
+   * reaches it. Clamping `inner` (as PrayTimes does) hides that and yields an
+   * angle of 0/180 degrees — at 69°N on the solstice that put Maghrib at 00:46,
+   * i.e. after midnight and before Isha. The caller handles `NaN` instead.
+   */
   const sunAngleTime = (angle: number, t: number, ccw = false) => {
     const { declination } = sunPosition(jDate + t);
     const noon = midDay(t);
     const inner =
       (-sin(angle) - sin(declination) * sin(lat)) / (cos(declination) * cos(lat));
-    const clamped = Math.max(-1, Math.min(1, inner));
-    const delta = arccos(clamped) / 15;
+    if (inner > 1 || inner < -1) return Number.NaN;
+    const delta = arccos(inner) / 15;
     return noon + (ccw ? -delta : delta);
   };
 
@@ -148,16 +154,26 @@ export function computePrayerTimes(date: Date, opts: PrayerOptions): ComputedTim
   };
 
   for (let i = 0; i < 3; i += 1) {
-    const fajr = sunAngleTime(params.fajr, times.fajr, true);
-    const sunrise = sunAngleTime(0.833, times.sunrise, true);
-    const dhuhr = midDay(times.dhuhr) + 1 / 60;
-    const asr = asrTime(asrFactor, times.asr);
-    const maghrib = params.maghrib
-      ? sunAngleTime(params.maghrib, times.maghrib)
-      : sunAngleTime(0.833, times.maghrib);
-    const isha = params.ishaMinutes
-      ? maghrib + params.ishaMinutes / 60
-      : sunAngleTime(params.isha, times.isha);
+    // A NaN angle (sun never reaches it) is carried forward as NaN rather than
+    // being replaced by a bogus hour, so the high-latitude rule can see it.
+    const keep = (next: number, prev: number) =>
+      Number.isFinite(next) ? next : i === 0 ? Number.NaN : prev;
+    const fajr = keep(sunAngleTime(params.fajr, times.fajr, true), times.fajr * 24);
+    const sunrise = keep(sunAngleTime(0.833, times.sunrise, true), times.sunrise * 24);
+    const dhuhr = keep(midDay(times.dhuhr) + 1 / 60, times.dhuhr * 24);
+    const asr = keep(asrTime(asrFactor, times.asr), times.asr * 24);
+    const maghrib = keep(
+      params.maghrib
+        ? sunAngleTime(params.maghrib, times.maghrib)
+        : sunAngleTime(0.833, times.maghrib),
+      times.maghrib * 24,
+    );
+    const isha = keep(
+      params.ishaMinutes
+        ? maghrib + params.ishaMinutes / 60
+        : sunAngleTime(params.isha, times.isha),
+      times.isha * 24,
+    );
     times = {
       fajr: fajr / 24,
       sunrise: sunrise / 24,
@@ -168,14 +184,96 @@ export function computePrayerTimes(date: Date, opts: PrayerOptions): ComputedTim
     };
   }
 
+  // Convert from the longitude-local solar scale to civil clock time. A NaN
+  // hour means the sun never reached that angle and is kept as NaN until the
+  // high-latitude rule below can substitute for it.
   const out = {} as ComputedTimes;
   (Object.keys(times) as PrayerKey[]).forEach((k) => {
-    // Convert from the longitude-local solar scale to civil clock time.
-    let v = times[k] * 24 + tz - lng / 15;
-    if (!Number.isFinite(v)) v = 0;
-    out[k] = fixHour(v);
+    const v = times[k] * 24 + tz - lng / 15;
+    out[k] = Number.isFinite(v) ? fixHour(v) : Number.NaN;
+  });
+
+  /*
+   * Above ~48° in summer the sun may never dip to the twilight angle, so the
+   * hour angle is NaN. Rather than emit a time the sky never reaches (the old
+   * clamp gave Tromsø a Maghrib of 00:46, before Isha), substitute the
+   * conventional middle-of-the-night value.
+   */
+  const needsFajr = !Number.isFinite(out.fajr);
+  const needsIsha = !Number.isFinite(out.isha);
+  if (needsFajr || needsIsha) {
+    Object.assign(out, midNightFallback(out, needsFajr, needsIsha));
+  }
+
+  /*
+   * Polar day (e.g. Tromsø 69.6°N in June) has no sunset at all, so there is no
+   * night to divide. No rule can produce a meaningful Maghrib or Isha, so the
+   * day is spread evenly over the 24 hours of continuous daylight — a marked
+   * estimate rather than a plausible-looking lie. The UI flags it with
+   * `isPolarDay`.
+   */
+  if (!Number.isFinite(out.maghrib) || !Number.isFinite(out.sunrise)) {
+    return {
+      ...out,
+      ...polarDaySpread(out),
+    };
+  }
+
+  (Object.keys(out) as PrayerKey[]).forEach((k) => {
+    if (!Number.isFinite(out[k])) out[k] = Number.isFinite(out.dhuhr) ? out.dhuhr : 12;
   });
   return out;
+}
+
+/**
+ * Even 24-hour spread across continuous daylight, anchored on solar noon.
+ * Ordering (Fajr < Sunrise < Dhuhr < Asr < Maghrib < Isha) still holds.
+ */
+function polarDaySpread(out: ComputedTimes): ComputedTimes {
+  const noon = Number.isFinite(out.dhuhr) ? out.dhuhr : 12;
+  const asr = Number.isFinite(out.asr) ? out.asr : noon + 3.5;
+  // Keep the evening prayers after Asr even though the "sunset" is nominal.
+  const maghrib = Math.max(noon + 4.5, asr + 0.75);
+  const isha = Math.max(noon + 6, maghrib + 1);
+  return {
+    fajr: Math.min(noon - 6, noon - 0.5),
+    sunrise: Math.min(noon - 4.5, noon - 0.25),
+    dhuhr: noon,
+    asr,
+    maghrib: fixHour(maghrib),
+    isha: fixHour(isha),
+  };
+}
+
+/**
+ * Middle-of-the-night rule for a twilight that never happens.
+ *
+ * The night is the span from sunset to the next sunrise; Fajr and Isha are each
+ * placed one third of the way in from either end. This is the convention used
+ * by `adhan`'s `HighLatitudeRule.MiddleOfTheNight` and by most national
+ * calendars above 48°, and it keeps Fajr < Sunrise < Dhuhr < Maghrib < Isha.
+ */
+function midNightFallback(
+  out: ComputedTimes,
+  needsFajr: boolean,
+  needsIsha: boolean,
+): Partial<ComputedTimes> {
+  const sunset = out.maghrib;
+  const sunrise = out.sunrise;
+  if (!Number.isFinite(sunset) || !Number.isFinite(sunrise)) return {};
+
+  // Maghrib can legitimately land just after midnight at high latitude
+  // (Reykjavík: 00:04), so the night has to be measured forwards from sunset
+  // rather than assuming sunset < sunrise.
+  let nightLength = sunrise - sunset;
+  while (nightLength <= 0) nightLength += 24;
+  if (!Number.isFinite(nightLength) || nightLength <= 0 || nightLength > 24) return {};
+
+  const third = nightLength / 3;
+  const patch: Partial<ComputedTimes> = {};
+  if (needsIsha) patch.isha = fixHour(sunset + third);
+  if (needsFajr) patch.fajr = fixHour(sunset + nightLength - third);
+  return patch;
 }
 
 export function hoursToMinutes(hours: number): number {

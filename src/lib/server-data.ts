@@ -1,6 +1,7 @@
 import { asc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { appSettings, prayerPrefs, worldClocks } from "@/db/schema";
+import { normalizePref } from "./calibration";
 import type { MethodKey } from "./prayer";
 import type { PrayerPref, Settings, WorldClock } from "./types";
 
@@ -85,13 +86,20 @@ function toClock(row: typeof worldClocks.$inferSelect): WorldClock {
 export async function getPrayerPrefs(): Promise<PrayerPref[]> {
   try {
     const rows = await db.select().from(prayerPrefs);
-    return rows.map((row) => ({
-      prayerKey: row.prayerKey,
-      customTime: row.customTime,
-      offsetMinutes: row.offsetMinutes,
-      reminderEnabled: row.reminderEnabled,
-    }));
+    return rows.map(rowToPrayerPref);
   } catch {
     return [];
   }
+}
+
+function rowToPrayerPref(row: typeof prayerPrefs.$inferSelect): PrayerPref {
+  return normalizePref({
+    prayerKey: row.prayerKey,
+    mode: row.mode as PrayerPref["mode"],
+    customTime: row.customTime,
+    offsetMinutes: row.offsetMinutes,
+    calibratedOn: row.calibratedOn,
+    roundToMinutes: row.roundToMinutes,
+    reminderEnabled: row.reminderEnabled,
+  });
 }

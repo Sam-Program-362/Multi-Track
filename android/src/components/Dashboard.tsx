@@ -11,6 +11,7 @@ import {
   toHijri,
 } from "@/lib/calendars";
 import { guessTimezone } from "@/lib/timezones";
+import { PRAYER_META } from "@/lib/prayer";
 import { buildSchedule } from "./IslamicPanel";
 import {
   addClock as addClockToStorage,
@@ -23,6 +24,7 @@ import {
   clearAll,
 } from "@/lib/storage";
 import {
+  REMINDER_HORIZON_DAYS,
   configureStatusBar,
   configureBackButton,
   isNative,
@@ -157,12 +159,21 @@ export default function Dashboard({
    */
   const reschedule = useCallback(async () => {
     if (!isNative()) return;
-    const today = new Date();
-    const items = buildSchedule(today, settings, prefs).map((item) => ({
-      key: item.key,
-      minutes: item.minutes,
-      enabled: item.reminder,
-    }));
+    // One entry per day of the horizon: prayer times move up to ~2 minutes a
+    // day, so stamping today's clock onto all seven days would already be
+    // several minutes off by the end of the week.
+    const items = Array.from({ length: REMINDER_HORIZON_DAYS }, (_, offset) => {
+      const date = new Date();
+      date.setDate(date.getDate() + offset);
+      return buildSchedule(date, settings, prefs)
+        .filter((item) => PRAYER_META[item.key].isPrayer)
+        .map((item) => ({
+          key: item.key,
+          minutes: item.minutes,
+          enabled: item.reminder,
+          dayOffset: offset,
+        }));
+    }).flat();
     const count = await schedulePrayerReminders({
       remindersEnabled: settings.remindersEnabled,
       sound: (settings.reminderSound as SoundId) ?? "chime",

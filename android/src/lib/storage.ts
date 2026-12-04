@@ -13,8 +13,13 @@ import { Preferences } from "@capacitor/preferences";
 import { METHODS, PRAYER_ORDER, type MethodKey } from "./prayer";
 import type { PrayerPref, Settings, WorldClock } from "./types";
 
-/** Bump this when the shape below changes and add a step to `migrate`. */
-export const STORAGE_VERSION = 1;
+/**
+ * Bump this when the shape below changes and add a step to `migrate`.
+ *
+ * 2 – prayer prefs gained `mode` / `calibratedOn` / `roundToMinutes` so manual
+ *     entries become seasonal calibrations instead of frozen clock times.
+ */
+export const STORAGE_VERSION = 2;
 
 const STORAGE_KEY = "multitrack:store:v1";
 
@@ -177,7 +182,15 @@ export function sanitizeSettings(patch: unknown, current: Settings): Settings {
   return next;
 }
 
-/** Same rules the old `/api/prayers` PUT route enforced. */
+/**
+ * Validate one prayer preference.
+ *
+ * A `customTime` with no `mode` comes from a build before calibration existed,
+ * where a manual time meant "always this exact clock time". Those are adopted
+ * as `fixed` pins so an upgrade never silently moves a schedule the user had
+ * already set; switching a prayer to "Masjid time" converts it into a seasonal
+ * calibration.
+ */
 export function sanitizePref(patch: unknown): PrayerPref {
   const body = isRecord(patch) ? patch : {};
   const key = typeof body.prayerKey === "string" ? body.prayerKey.trim() : "";
@@ -191,14 +204,34 @@ export function sanitizePref(patch: unknown): PrayerPref {
     }
     customTime = body.customTime.trim();
   }
+  const mode =
+    body.mode === "astro" || body.mode === "mosque" || body.mode === "fixed"
+      ? body.mode
+      : customTime
+        ? "fixed"
+        : "astro";
   const offsetMinutes =
     typeof body.offsetMinutes === "number" && Number.isFinite(body.offsetMinutes)
-      ? Math.max(-120, Math.min(120, Math.round(body.offsetMinutes)))
+      ? Math.max(-720, Math.min(720, Math.round(body.offsetMinutes)))
       : 0;
+  const calibratedOn =
+    typeof body.calibratedOn === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.calibratedOn)
+      ? body.calibratedOn
+      : null;
+  const roundToMinutes =
+    typeof body.roundToMinutes === "number" && Number.isFinite(body.roundToMinutes)
+      ? Math.max(0, Math.min(60, Math.round(body.roundToMinutes)))
+      : 0;
+  if (mode !== "astro" && customTime === null) {
+    throw new Error(`A ${mode} prayer needs a time`);
+  }
   return {
     prayerKey: key,
+    mode,
     customTime,
-    offsetMinutes,
+    offsetMinutes: mode === "fixed" ? 0 : offsetMinutes,
+    calibratedOn: mode === "mosque" ? calibratedOn : null,
+    roundToMinutes,
     reminderEnabled: body.reminderEnabled !== false,
   };
 }
@@ -233,6 +266,8 @@ function sanitizeClock(raw: unknown, fallbackId: number, sortOrder: number): Wor
  *
  * - missing / unparseable data  -> fresh defaults
  * - older version               -> migrated forward, user data preserved
+ *   (v1 manual times had no mode and were frozen clock values: they become
+ *   `fixed` pins in `sanitizePref` so the upgrade changes nothing visible)
  * - newer version               -> left alone (a downgrade), values re-validated
  */
 function migrate(raw: unknown): StoreShape {

@@ -23,8 +23,20 @@ export type WorldClock = {
 
 export type PrayerPref = {
   prayerKey: string;
+  /**
+   * astro  – recalculated from the sun every day
+   * mosque – astronomy + the gap the user calibrated against their masjid
+   * fixed  – pinned to `customTime` on the clock, never follows the season
+   */
+  mode: "astro" | "mosque" | "fixed";
+  /** For `mosque` this is the anchor jamaat time; for `fixed` the pinned time. */
   customTime: string | null;
+  /** Persistent minutes between the entry and the astronomical time. */
   offsetMinutes: number;
+  /** `YYYY-MM-DD` the mosque offset was captured on. */
+  calibratedOn: string | null;
+  /** Round up to the next N-minute announcement block (0 = off). */
+  roundToMinutes: number;
   reminderEnabled: boolean;
 };
 
